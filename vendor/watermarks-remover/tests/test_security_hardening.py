@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -34,6 +35,7 @@ from container_meta import (
     ZipBudgetExceeded,
     _check_zip_budget,
     _drop_tag_blocks,
+    _meta_attrs,
     _pdf_structured_blob,
     _read_zip_member,
     _script_tag_is_jsonld,
@@ -187,6 +189,137 @@ def test_safe_write_bytes_creates_parent_dirs(tmp_path: Path):
     assert dest.read_bytes() == b"\x00\x01"
 
 
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_safe_write_bytes_preserves_existing_file_mode(tmp_path: Path):
+    dest = tmp_path / "script.sh"
+    dest.write_bytes(b"before")
+    dest.chmod(0o755)
+
+    safe_write_bytes(dest, b"after")
+
+    assert dest.read_bytes() == b"after"
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o755
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_safe_write_bytes_and_backup_path_clear_special_mode_bits(tmp_path: Path, monkeypatch):
+    dest = tmp_path / "tool.sh"
+    dest.write_bytes(b"before")
+    dest.chmod(0o1755)
+    real_stat = dest.lstat()
+    special_stat = os.stat_result(
+        (stat.S_IFREG | 0o7755, *real_stat[1:]),
+    )
+    orig_lstat = Path.lstat
+    orig_fstat = os.fstat
+    orig_fchmod = os.fchmod
+    recorded_modes: list[int] = []
+
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: special_stat if self == dest else orig_lstat(self),
+    )
+    monkeypatch.setattr(
+        os,
+        "fchmod",
+        lambda fd, mode: (recorded_modes.append(mode), orig_fchmod(fd, mode))[1],
+    )
+    safe_write_bytes(dest, b"after")
+    assert recorded_modes[-1] == 0o755
+    assert stat.S_IMODE(orig_lstat(dest).st_mode) == 0o755
+
+    dest_stat = orig_lstat(dest)
+    special_after_stat = os.stat_result(
+        (stat.S_IFREG | 0o7755, *dest_stat[1:]),
+    )
+
+    def _fake_fstat(fd: int):
+        st = orig_fstat(fd)
+        if st.st_dev == dest_stat.st_dev and st.st_ino == dest_stat.st_ino:
+            return special_after_stat
+        return st
+
+    monkeypatch.setattr(os, "fstat", _fake_fstat)
+    bak, created = backup_path(dest)
+    assert created is True
+    assert recorded_modes[-1] == 0o755
+    assert stat.S_IMODE(bak.stat().st_mode) == 0o755
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_safe_write_bytes_preserves_concurrent_permission_restriction(tmp_path: Path, monkeypatch):
+    dest = tmp_path / "script.sh"
+    dest.write_bytes(b"before")
+    dest.chmod(0o755)
+    real_fsync = os.fsync
+    restricted = False
+
+    def _fsync(fd: int) -> None:
+        nonlocal restricted
+        real_fsync(fd)
+        if not restricted:
+            dest.chmod(0o640)
+            restricted = True
+
+    monkeypatch.setattr(os, "fsync", _fsync)
+    safe_write_bytes(dest, b"after")
+
+    assert restricted
+    assert dest.read_bytes() == b"after"
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_safe_write_bytes_preserves_permission_restriction_at_replace(tmp_path: Path, monkeypatch):
+    dest = tmp_path / "script.sh"
+    dest.write_bytes(b"before")
+    dest.chmod(0o755)
+    real_replace = os.replace
+
+    def _replace(src: str, dst: str | Path) -> None:
+        dest.chmod(0o640)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _replace)
+    safe_write_bytes(dest, b"after")
+
+    assert dest.read_bytes() == b"after"
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_safe_write_bytes_closes_temp_descriptor_when_source_open_fails(
+    tmp_path: Path, monkeypatch
+):
+    dest = tmp_path / "script.sh"
+    dest.write_bytes(b"before")
+    real_mkstemp = common.tempfile.mkstemp
+    real_open = os.open
+    temp_fd = None
+
+    def _mkstemp(*args, **kwargs):
+        nonlocal temp_fd
+        temp_fd, temp_name = real_mkstemp(*args, **kwargs)
+        return temp_fd, temp_name
+
+    def _open(path, flags, *args, **kwargs):
+        if Path(path) == dest:
+            raise FileNotFoundError(dest)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(common.tempfile, "mkstemp", _mkstemp)
+    monkeypatch.setattr(os, "open", _open)
+
+    with pytest.raises(FileNotFoundError):
+        safe_write_bytes(dest, b"after")
+
+    assert temp_fd is not None
+    with pytest.raises(OSError):
+        os.fstat(temp_fd)
+    assert not list(tmp_path.glob(".script.sh.*.tmp"))
+
+
 def test_safe_write_bytes_without_fchmod(tmp_path: Path, monkeypatch):
     # os.fchmod is POSIX-only; on Windows the write must still go through.
     monkeypatch.delattr(os, "fchmod", raising=False)
@@ -204,6 +337,18 @@ def test_backup_path_creates_bak_copy(tmp_path: Path):
     assert created is True
     assert bak.read_text() == "body"
     assert src.read_text() == "body"
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="requires POSIX file mode support")
+def test_backup_path_preserves_source_mode(tmp_path: Path):
+    src = tmp_path / "script.sh"
+    src.write_text("#!/bin/sh\necho hi\n")
+    src.chmod(0o755)
+
+    bak, created = backup_path(src)
+
+    assert created is True
+    assert stat.S_IMODE(bak.stat().st_mode) == 0o755
 
 
 def test_backup_path_refuses_symlinked_bak(tmp_path: Path):
@@ -311,6 +456,20 @@ def test_clean_svg_comment_end_forms():
     assert b"Anthropic" not in cleaned
     assert b"plain" in cleaned
     assert any("comment" in a for a in actions)
+
+
+def test_meta_attr_scan_is_linear_on_codeql_witness():
+    # CodeQL py/polynomial-redos (code-scanning alert 38): a tag starting with
+    # 'name="' and many repetitions of 'name="a'. The tempered-dot attribute
+    # regex was the finding; this forward scan must stay linear, including
+    # through clean_html, which is the upload path.
+    pump = 'name="' + 'name="a' * (256 * 1024 // 7)
+    attrs = _assert_completes_fast(_meta_attrs, pump)
+    # Last paired value. Locked so a scanner that bails out still fails.
+    assert attrs == {"name": "aname="}
+    page = "<meta " + pump + ">"
+    cleaned, _actions = _assert_completes_fast(clean_html, page)
+    assert cleaned == page
 
 
 def test_clean_html_jsonld_flood_is_linear():

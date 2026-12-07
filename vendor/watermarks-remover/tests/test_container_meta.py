@@ -112,6 +112,118 @@ def test_html_meta_strip():
     assert any("drop" in a for a in actions)
 
 
+def test_html_data_ai_prefix_attributes_not_ai():
+    # Issue #395: the scan matched any attribute name starting with "data-ai",
+    # so ordinary application attributes were flagged and silently stripped.
+    html = (
+        '<html><body><div data-aid="42">Donor</div>'
+        '<span data-airline="LH">Lufthansa</span></body></html>'
+    )
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert not has_ai, findings
+    cleaned, actions = clean_html(html)
+    assert 'data-aid="42"' in cleaned
+    assert 'data-airline="LH"' in cleaned
+    assert "no HTML AI meta removed" in actions
+
+
+def test_html_data_ai_attribute_value_with_embedded_quote_stripped_whole():
+    # Regression: the data-ai* scan used `[^"']*` for the value, which stops at
+    # the *other* quote character. A double-quoted value holding an apostrophe
+    # was truncated mid-value: clean_html dropped only `data-ai-summary="Bob'`
+    # and left `s review"` behind, corrupting the tag (same class as #373).
+    html = (
+        "<html><body>"
+        '<div class="wrap" data-ai-summary="Bob\'s review of the page">text</div>'
+        "<span data-ai-note='say \"hi\" now'>more</span>"
+        "</body></html>"
+    )
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert has_ai, findings
+    cleaned, _actions = clean_html(html)
+    assert "data-ai-summary" not in cleaned
+    assert "data-ai-note" not in cleaned
+    assert '<div class="wrap">text</div>' in cleaned
+    assert "<span>more</span>" in cleaned
+    # No half-removed value may leak into the tag.
+    assert "review of the page" not in cleaned
+    assert 'say "hi"' not in cleaned
+
+
+def test_html_data_ai_attribute_value_spanning_newlines_matched_whole():
+    # Regression: without re.S, `.` cannot match line breaks, so a quoted
+    # data-ai* value containing a newline was missed by inspect_html and
+    # left in the document by clean_html (the pre-`\"`-aware `[^"']*`
+    # pattern did match newlines).
+    html = '<html><body><div data-ai-note="first\nsecond">text</div></body></html>'
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert has_ai, findings
+    cleaned, _actions = clean_html(html)
+    assert "data-ai-note" not in cleaned
+    assert "first" not in cleaned and "second" not in cleaned
+    assert "<div>text</div>" in cleaned
+
+
+def test_html_data_ai_in_body_prose_untouched():
+    # Follow-up regression: the scan ran on the full document text, so prose
+    # that merely mentions `data-ai="..."` lost the quoted words it held --
+    # visible text, not provenance. Only real attributes inside start tags
+    # may be flagged or stripped.
+    html = '<p>Set data-ai="Bob\'s note" in prose.</p>'
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert not has_ai, findings
+    cleaned, actions = clean_html(html)
+    assert cleaned == html
+    assert "no HTML AI meta removed" in actions
+
+
+def test_html_data_ai_inside_other_attribute_value_untouched():
+    # `data-ai=` text inside another attribute's quoted value is not an
+    # attribute; the real data-ai* attribute in the same tag still goes.
+    html = '<div title="keep data-ai=\'x\' here" data-ai="real">text</div>'
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert has_ai, findings
+    assert findings == ['attr: data-ai="real"'], findings
+    cleaned, _actions = clean_html(html)
+    assert "keep data-ai='x' here" in cleaned
+    assert 'data-ai="real"' not in cleaned
+    assert "<div title=\"keep data-ai='x' here\">text</div>" in cleaned
+
+
+def test_html_unquoted_value_quote_is_literal():
+    # A quote inside an unquoted attribute value (e.g. title=it's) is literal
+    # text, not the opening of a quoted region; only quotes right after '='
+    # open one. Before the '=' guard this tag scanned as unterminated.
+    html = '<div title=it\'s data-ai="x">text</div>'
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert has_ai, findings
+    cleaned, _actions = clean_html(html)
+    assert 'data-ai="x"' not in cleaned
+    assert "<div title=it's>text</div>" in cleaned
+
+
+def test_html_data_ai_value_with_tag_close_char_stripped():
+    # Quote-aware tag scanning: a '>' inside a quoted value must not end the
+    # tag and hide the attribute from the strip.
+    html = '<div data-ai="a>b">text</div>'
+    cleaned, _actions = clean_html(html)
+    assert "data-ai" not in cleaned
+    assert "a>b" not in cleaned
+    assert "<div>text</div>" in cleaned
+
+
+@pytest.mark.parametrize(
+    "attr",
+    ['data-ai="gpt"', 'data-ai-generated="yes"', "data-ai_model='gpt'"],
+)
+def test_html_data_ai_metadata_attributes_still_stripped(attr):
+    html = f"<html><body><div {attr}>Hi</div></body></html>"
+    _c2, has_ai, findings, _ = inspect_html(html)
+    assert has_ai, findings
+    cleaned, _actions = clean_html(html)
+    assert attr.split("=")[0] not in cleaned
+
+
 def test_html_cms_generator_not_ai():
     html = '<meta name="generator" content="WordPress 6.0">'
     has_c2pa, has_ai, findings, _ = inspect_html(html)
@@ -241,6 +353,53 @@ def test_html_ai_generator_still_dropped():
     html = '<meta name="generator" content="Claude">'
     cleaned, actions = clean_html(html)
     assert "Claude" not in cleaned
+    assert any("drop" in a for a in actions)
+
+
+def test_html_gt_in_quoted_meta_value_keeps_own_description():
+    # A '>' inside a quoted attribute value is part of the value, not the end
+    # of the tag: the page's own description must not be flagged, and clean
+    # must neither truncate the tag nor leave stray markup behind.
+    html = (
+        '<html><head><meta name="description" '
+        'content="Compare Claude > GPT-4o performance"></head>'
+        "<body>Body</body></html>"
+    )
+    _has_c2pa, has_ai, _findings, _ = inspect_html(html)
+    assert not has_ai
+    cleaned, _actions = clean_html(html)
+    assert cleaned == html
+
+
+def test_html_gt_in_quoted_meta_value_hides_no_provenance():
+    # The same quoted-'>' form must not hide provenance either: the marker
+    # sits after the '>' inside the value, so it only counts once the tag is
+    # matched to its real end.
+    html = (
+        '<html><head><meta name="keywords" '
+        'content="notes > generated by ChatGPT"></head>'
+        "<body>Body</body></html>"
+    )
+    _has_c2pa, has_ai, findings, _ = inspect_html(html)
+    assert has_ai
+    assert any(f.startswith("meta:") for f in findings)
+    cleaned, _actions = clean_html(html)
+    assert "generated by ChatGPT" not in cleaned
+    assert "notes >" not in cleaned
+    assert "<body>Body</body>" in cleaned
+
+
+def test_html_meta_scan_preserved_without_quoted_gt():
+    # Existing whole-tag behaviour is unchanged when no '>' hides inside a
+    # quoted value: generator provenance is still dropped, other tags kept.
+    html = """<html><head>
+<meta name="generator" content="ChatGPT">
+<meta name="viewport" content="width=device-width">
+</head></html>"""
+    assert inspect_html(html)[1]
+    cleaned, actions = clean_html(html)
+    assert "ChatGPT" not in cleaned
+    assert "viewport" in cleaned
     assert any("drop" in a for a in actions)
 
 
@@ -1177,3 +1336,54 @@ def test_markdown_frontmatter_and_comment_both_cleaned():
     assert "Gemini" not in cleaned
     assert "title: Post" in cleaned
     assert "Body" in cleaned
+
+
+@pytest.mark.parametrize(
+    ("filename", "owner_filename"),
+    [
+        ("report.docx", "~$report.docx"),
+        ("quarterly-report.docx", "~$arterly-report.docx"),
+    ],
+)
+def test_clean_file_refuses_open_office_document_before_backup(
+    tmp_path: Path, filename: str, owner_filename: str
+):
+    path = tmp_path / filename
+    original = _make_docx_with_app()
+    path.write_bytes(original)
+    (tmp_path / owner_filename).write_text("office owner", encoding="utf-8")
+
+    result = _run("clean_file.py", str(path), "--in-place", "--json")
+
+    assert result.returncode == 2
+    assert "Office owner file exists" in result.stderr
+    assert path.read_bytes() == original
+    assert not path.with_suffix(path.suffix + ".bak").exists()
+
+
+def test_clean_container_refuses_open_office_document(tmp_path: Path):
+    path = tmp_path / "open.docx"
+    dest = tmp_path / "cleaned.docx"
+    path.write_bytes(_make_docx_with_app())
+    (tmp_path / "~$open.docx").write_text("office owner", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="owner file exists"):
+        clean_container(path, dest)
+
+    assert not dest.exists()
+
+
+def test_unknown_extension_html_with_svg_sniffs_as_html():
+    """An unknown-extension HTML document containing inline SVG sniffs as HTML, not SVG."""
+    data = (
+        b"<!DOCTYPE html>\n"
+        b'<html><head><meta name="generator" content="Claude"></head>\n'
+        b'<body><svg width="10" height="10"><circle r="4"/></svg>\n'
+        b"<p>hello</p></body></html>"
+    )
+    assert detect_container_format(Path("page.hbs"), data) == "html"
+    assert detect_container_format(Path("page"), data) == "html"
+
+    # And an actual SVG still sniffs as SVG
+    svg_data = b'<svg width="10" height="10"><circle r="4"/></svg>'
+    assert detect_container_format(Path("icon"), svg_data) == "svg"

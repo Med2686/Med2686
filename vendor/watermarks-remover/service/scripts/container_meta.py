@@ -19,14 +19,16 @@ import time
 import urllib.parse
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from common import (
     c2patool_probe_note,
     classify_finding_confidence,
+    decode_utf8_bom,
     safe_arg,
     safe_write_bytes,
     safe_write_text,
@@ -307,8 +309,12 @@ def detect_container_format(path: Path, data: bytes | None = None) -> str:
     if data is not None:
         if data[:4] == b"%PDF":
             return "pdf"
-        if data[:100].lstrip().startswith(b"<") and b"svg" in data[:500].lower():
-            return "svg"
+        if data[:100].lstrip().startswith(b"<"):
+            prefix_lower = data[:500].lower()
+            if b"<!doctype html" in prefix_lower or b"<html" in prefix_lower:
+                return "html"
+            if re.search(rb"<svg[\s>]", prefix_lower):
+                return "svg"
         if data[:2] == b"PK":
             # zip-based; sniff
             try:
@@ -722,6 +728,35 @@ def _parse_simple_yaml_keys(block: str) -> list[tuple[str, str, int]]:
     return rows
 
 
+def _fm_value_continuation(lines: list[str], start: int, end: int) -> str:
+    """Value lines that continue a top-level key between two key lines.
+
+    Block scalars (`key: >` / `key: |`), wrapped plain values, and list items
+    (`- item`) all carry the value on the lines after the key. The extent is
+    the same one the clean path already drops: nested content up to the next
+    top-level key (or the end of the frontmatter block).
+    """
+    parts: list[str] = []
+    for line in lines[start:end]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue  # blank lines and comments belong to whichever block they sit in
+        if line[0] in (" ", "\t", "-"):
+            parts.append(stripped)
+    return "\n".join(parts)
+
+
+def _fm_joined_value(rows: list[tuple[str, str, int]], idx: int, lines: list[str]) -> str:
+    """The value of rows[idx] across its continuation lines, newline-joined."""
+    _key, line, i = rows[idx]
+    val = line.split(":", 1)[1] if ":" in line else ""
+    end = rows[idx + 1][2] if idx + 1 < len(rows) else len(lines)
+    cont = _fm_value_continuation(lines, i + 1, end)
+    if cont:
+        val = f"{val}\n{cont}" if val.strip() else cont
+    return val
+
+
 # Frontmatter keys that are Claude Code agent/skill *configuration* and happen
 # to collide with provenance key names. `model:` is in AI_FRONTMATTER_KEYS --
 # correct for a generated document, wrong for `.claude/agents/*.md`, where
@@ -750,17 +785,19 @@ def inspect_markdown(text: str) -> tuple[bool, bool, list[str], dict]:
     if m:
         has_fm = True
         block = m.group(1)
+        block_lines = block.splitlines()
         rows = _parse_simple_yaml_keys(block)
         is_agent = _is_agent_frontmatter([k for k, _l, _i in rows])
-        for key, _line, _i in rows:
+        for idx, (key, _line, _i) in enumerate(rows):
             keys.append(key)
             if is_agent and key.lower() in _AGENT_CONFIG_KEYS:
                 pass  # agent configuration, not provenance -- value still checked below
             elif key.lower() in AI_FRONTMATTER_KEYS or AI_META_NAME_RE.search(key):
                 has_ai = True
                 findings.append(f"frontmatter key: {key}")
-            # also check value
-            val = _line.split(":", 1)[1] if ":" in _line else ""
+            # also check value -- it may span continuation lines (block
+            # scalars, wrapped values, list items), so scan the joined text
+            val = _fm_joined_value(rows, idx, block_lines)
             if named_value_is_ai(key, val):
                 has_ai = True
                 findings.append(f"frontmatter value hit on {key}")
@@ -786,10 +823,15 @@ def clean_markdown(text: str) -> tuple[str, list[str]]:
     if m:
         block = m.group(1)
         body = text[m.end() :]
+        newline = "\r\n" if "\r\n" in block else "\n"
+        block_lines = block.splitlines()
+        rows = _parse_simple_yaml_keys(block)
+        row_at = {i: n for n, (_k, _l, i) in enumerate(rows)}
         kept: list[str] = []
         dropping = False  # inside the nested block of a dropped top-level key
-        is_agent = _is_agent_frontmatter([k for k, _l, _i in _parse_simple_yaml_keys(block)])
-        for line in block.splitlines():
+        dropped_any = False
+        is_agent = _is_agent_frontmatter([k for k, _l, _i in rows])
+        for li, line in enumerate(block_lines):
             stripped = line.strip()
 
             # Blank lines and comments belong to whichever block we are inside.
@@ -811,26 +853,38 @@ def clean_markdown(text: str) -> tuple[str, list[str]]:
                 continue
 
             key = km.group(1)
-            val = line.split(":", 1)[1] if ":" in line else ""
+            # A value may span continuation lines (block scalars, wrapped
+            # values, list items); scan the joined text -- the same text
+            # inspect_markdown sees -- so a phrase hidden there cannot
+            # survive, and the dropping logic below removes the whole block.
+            n = row_at.get(li)
+            val = _fm_joined_value(rows, n, block_lines) if n is not None else ""
             if is_agent and key.lower() in _AGENT_CONFIG_KEYS:
                 pass  # agent configuration -- fall through to the value check
             elif key.lower() in AI_FRONTMATTER_KEYS or AI_META_NAME_RE.search(key):
                 actions.append(f"drop frontmatter key: {key}")
                 dropping = True
+                dropped_any = True
                 continue
             if named_value_is_ai(key, val):
                 actions.append(f"drop frontmatter key (value hit): {key}")
                 dropping = True
+                dropped_any = True
                 continue
 
             dropping = False
             kept.append(line)
-        new_block = "\n".join(kept).strip("\n")
-        if new_block:
-            out = f"---\n{new_block}\n---\n{body}"
+        if not dropped_any:
+            # Preserve the original frontmatter block byte-for-byte (including CRLF
+            # line endings) when no provenance field was removed.
+            out = text
         else:
-            out = body.lstrip("\n")
-            actions.append("removed empty frontmatter block")
+            new_block = newline.join(kept).strip("\r\n")
+            if new_block:
+                out = f"---{newline}{new_block}{newline}---{newline}{body}"
+            else:
+                out = body
+                actions.append("removed empty frontmatter block")
     else:
         out = text
 
@@ -1158,7 +1212,9 @@ def _latex_pdfinfo_items(arg: str) -> list[tuple[str, str, int, int]]:
 def _latex_entry_class(key: str, value: str | None) -> tuple[bool, bool, bool]:
     r"""Return (ai, c2pa, clear) for one \hypersetup/\pdfinfo entry."""
     lkey = key.lower().lstrip("/")
-    ai = bool(AI_META_NAME_RE.search(key) or (value and AI_META_NAME_RE.search(value)))
+    norm_key = lkey[3:] if lkey.startswith("pdf") else lkey
+    raw_val = value.strip("{}()").strip() if value else ""
+    ai = bool(AI_META_NAME_RE.search(key) or (value and named_value_is_ai(norm_key, raw_val)))
     c2pa = bool(_C2PA_RE.search(key) or (value and _C2PA_RE.search(value)))
     clear = lkey in _CLEAR_HYPER_KEYS or lkey in _CLEAR_PDFINFO_KEYS
     return ai, c2pa, clear
@@ -1222,7 +1278,7 @@ def _latex_comment_class(line: str) -> tuple[bool, str, bool]:
     Aggressive: drop AI-provenance comment lines, % !TEX tooling comments, and
     Emacs/Vim modelines. Ordinary documentation comments survive.
     """
-    if AI_META_NAME_RE.search(line):
+    if _comment_is_provenance(line):
         return True, "AI markers", True
     if _LATEX_MAGIC_COMMENT_RE.search(line):
         return True, "magic comment", False
@@ -1373,14 +1429,20 @@ def clean_latex(text: str) -> tuple[str, list[str]]:
 # HTML
 # ---------------------------------------------------------------------------
 
+# Quote-aware on purpose: the body skips over quoted attribute values, so a
+# '>' inside a quoted `content` ("Compare Claude > GPT-4o") neither truncates
+# the tag nor leaves the rest of the attribute behind as stray text. Without
+# this, `_meta_attrs` never saw a value past the '>' and the whole-tag scan
+# judged the truncated prefix, dropping the owner's own prose.
 _META_TAG_RE = re.compile(
-    r"<meta\b[^>]*>",
+    r"""<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>""",
     re.I,
 )
-_META_ATTR_RE = re.compile(
-    r"""(name|property|content|generator)\s*=\s*(["'])((?:(?!\2).)*)\2""",
-    re.I,
-)
+# Names read from a <meta> tag. Matched as a substring, with no word boundary:
+# the regex this replaced did the same, so filename="x" still yields name=x.
+# A backreference around the value is CodeQL py/polynomial-redos on a tag from
+# an uploaded document, so the walk below is a single forward scan.
+_META_ATTR_NAMES = ("name", "property", "content", "generator")
 
 # Known AI vendor names for the "generator" meta tag. A plain CMS generator
 # (WordPress, Elementor) is CMS provenance, not AI-generator metadata.
@@ -1393,16 +1455,49 @@ _GENERATOR_AI_RE = re.compile(
 def _meta_attrs(tag: str) -> dict[str, str]:
     """Return the ``name``/``property``/``content``/``generator`` values of a tag.
 
-    Attribute names and values are lower-cased in the keys, values are kept as
-    written, and a later attribute wins over an earlier one with the same name.
+    Keys are lower-cased, values are kept as written, and a later attribute
+    wins over an earlier one with the same name.
 
-    The value capture is quote-aware: a `[^"']*` body stops at the *other* quote
-    character, so `content="Bob's C2PA manifest"` parsed as the value "Bob" and
-    the free-prose scan never saw the marker that was actually there. An
-    unquoted value is not read at all, which leaves the whole-tag scan to
-    decide that case.
+    The value read is quote-aware: it runs to its own closing quote, so
+    ``content="Bob's C2PA manifest"`` is not cut at the apostrophe. An
+    unquoted value, or a quote with no closer, is not read at all, which
+    leaves the whole-tag scan to decide that case. A failed attempt resumes
+    one character later, as ``finditer`` did.
     """
-    return {m.group(1).lower(): m.group(3) for m in _META_ATTR_RE.finditer(tag)}
+    attrs: dict[str, str] = {}
+    n = len(tag)
+    i = 0
+    while i < n:
+        name = None
+        for candidate in _META_ATTR_NAMES:
+            end = i + len(candidate)
+            if end <= n and tag[i:end].lower() == candidate:
+                name = candidate
+                break
+        if name is None:
+            i += 1
+            continue
+        j = i + len(name)
+        while j < n and tag[j].isspace():
+            j += 1
+        if j >= n or tag[j] != "=":
+            i += 1
+            continue
+        j += 1
+        while j < n and tag[j].isspace():
+            j += 1
+        if j >= n or tag[j] not in "\"'":
+            i += 1
+            continue
+        quote = tag[j]
+        value_start = j + 1
+        value_end = tag.find(quote, value_start)
+        if value_end < 0:
+            i += 1
+            continue
+        attrs[name] = tag[value_start:value_end]
+        i = value_end + 1
+    return attrs
 
 
 def _is_cms_generator_meta(tag: str) -> bool:
@@ -1567,6 +1662,145 @@ def _script_tag_is_jsonld(open_tag: str) -> bool:
     return False
 
 
+_DATA_AI_ATTR_NAME_RE = re.compile(r"data-ai(?:[-_][\w-]*)?", re.I)
+
+
+def _find_start_tag_end(text: str, start: int) -> int:
+    """End index (exclusive) of the start tag at 'start', or -1 if unterminated.
+
+    Quote-aware: a '>' inside a quoted attribute value does not end the tag.
+    A quote only opens a quoted region right after '=' (whitespace between
+    allowed), so quotes inside unquoted values stay literal. Linear, like
+    _find_tag_end, but reports unterminated tags instead of swallowing the
+    rest of the document.
+    """
+    i, n = start + 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == ">":
+            return i + 1
+        if c in "\"'":
+            j = i - 1
+            while j > start and text[j] in _HTML_SPACE:
+                j -= 1
+            if text[j] != "=":
+                # Literal quote inside an unquoted value: not a region opener.
+                i += 1
+                continue
+            quote = c
+            i += 1
+            while i < n and text[i] != quote:
+                i += 1
+            if i >= n:
+                return -1  # the quoted value never closes
+            i += 1  # skip closing quote
+        else:
+            i += 1
+    return -1
+
+
+def _iter_start_tags(text: str) -> Iterator[tuple[int, int]]:
+    """Yield (start, end) for start tags: '<' + letter, closed by '>'.
+
+    Comments, doctypes and closing tags do not start a tag. An unterminated
+    tag swallows the rest of the document (like _iter_script_blocks), so a
+    flood of openers with no '>' costs one pass, not a rescan per opener.
+    """
+    i, n = 0, len(text)
+    while i < n:
+        lt = text.find("<", i)
+        if lt < 0 or lt + 1 >= n:
+            return
+        if not text[lt + 1].isalpha():
+            i = lt + 1
+            continue
+        end = _find_start_tag_end(text, lt)
+        if end < 0:
+            return
+        yield lt, end
+        i = end
+
+
+def _data_ai_attr_spans(tag: str) -> list[tuple[int, int]]:
+    """Locate data-ai* attribute units (name + quoted value) in one start tag.
+
+    Quote-aware like _script_tag_is_jsonld: attribute names are read only
+    outside quoted values, so `data-ai=` inside another attribute's value is
+    not found. The separator group keeps the match to the bare `data-ai`
+    attribute or a `data-ai-*`/`data-ai_*` provenance name; without it,
+    `data-aid` / `data-airline` matched too (issue #395).
+    """
+    spans: list[tuple[int, int]] = []
+    i, n = 1, len(tag)  # skip '<'
+    while i < n and tag[i] not in _HTML_SPACE + "/>":  # tag name
+        i += 1
+    while i < n:
+        unit_start = i
+        while i < n and tag[i] in _HTML_SPACE:
+            i += 1
+        if i >= n or tag[i] == ">":
+            break
+        name_start = i
+        while i < n and tag[i] not in "=" + _HTML_SPACE + "/>":
+            i += 1
+        name = tag[name_start:i]
+        while i < n and tag[i] in _HTML_SPACE:
+            i += 1
+        quoted = False
+        closed = False
+        if i < n and tag[i] == "=":
+            i += 1
+            while i < n and tag[i] in _HTML_SPACE:
+                i += 1
+            if i < n and tag[i] in "\"'":
+                quote = tag[i]
+                quoted = True
+                i += 1
+                while i < n and tag[i] != quote:
+                    i += 1
+                closed = i < n
+                i += 1  # skip closing quote
+            else:
+                while i < n and tag[i] not in _HTML_SPACE + ">":
+                    i += 1
+        if i == unit_start:
+            i += 1  # stray char, e.g. the '/' of a self-closing tag
+            continue
+        if quoted and closed and _DATA_AI_ATTR_NAME_RE.fullmatch(name):
+            spans.append((unit_start, i))
+    return spans
+
+
+def _drop_data_ai_attrs_from_start_tags(text: str) -> tuple[str, int]:
+    """Strip data-ai* attributes, but only inside real start tags.
+
+    The earlier full-document pattern also deleted `data-ai="..."` written in
+    body prose, losing visible text; scoping to start tags keeps it intact.
+    """
+    parts: list[str] = []
+    total = 0
+    last = 0
+    for tag_start, tag_end in _iter_start_tags(text):
+        tag = text[tag_start:tag_end]
+        spans = _data_ai_attr_spans(tag)
+        if not spans:
+            continue
+        parts.append(text[last:tag_start])
+        last = tag_end
+        tag_parts: list[str] = []
+        tag_last = 0
+        for s, e in spans:
+            tag_parts.append(tag[tag_last:s])
+            tag_last = e
+        tag_parts.append(tag[tag_last:])
+        parts.append("".join(tag_parts))
+        total += len(spans)
+    if not total:
+        return text, 0
+    parts.append(text[last:])
+    return "".join(parts), total
+
+
 def inspect_html(text: str) -> tuple[bool, bool, list[str], dict]:
     findings: list[str] = []
     has_ai = False
@@ -1596,10 +1830,17 @@ def inspect_html(text: str) -> tuple[bool, bool, list[str], dict]:
         findings.append(f"comment: {block[:120]}")
         if re.search(r"c2pa|content.?credential", block, re.I):
             has_c2pa = True
-    # data-ai* attributes
-    for m in re.finditer(r"\bdata-ai[\w-]*\s*=\s*[\"'][^\"']*[\"']", text, re.I):
-        has_ai = True
-        findings.append(f"attr: {m.group(0)[:80]}")
+    # data-ai* attributes, scoped to real attributes inside start tags: quoted
+    # values are read as one unit (either quote character, line breaks
+    # included), so a value holding the other quote is matched whole (same
+    # class as #373), and `data-ai="..."` written in body prose -- visible
+    # text, not provenance -- stays out of the report (follow-up finding on
+    # the earlier full-document pattern).
+    for tag_start, tag_end in _iter_start_tags(text):
+        tag = text[tag_start:tag_end]
+        for attr_start, attr_end in _data_ai_attr_spans(tag):
+            has_ai = True
+            findings.append(f"attr: {tag[attr_start:attr_end].strip()[:80]}")
 
     uri_c2pa, uri_ai, uri_findings = _inspect_embedded_data_uris(text)
     if uri_c2pa:
@@ -1649,7 +1890,9 @@ def clean_html(text: str) -> tuple[str, list[str]]:
     out, n = _drop_provenance_comments(out)
     if n:
         actions.append(f"drop AI provenance comment x{n}")
-    out2, n = re.subn(r"\sdata-ai[\w-]*\s*=\s*[\"'][^\"']*[\"']", "", out, flags=re.I)
+    # Tag-scoped like the inspect scan: the full-document pattern also
+    # deleted `data-ai="..."` written in body prose.
+    out2, n = _drop_data_ai_attrs_from_start_tags(out)
     if n:
         actions.append(f"drop data-ai* attributes x{n}")
         out = out2
@@ -2005,8 +2248,110 @@ def _zip_namelist(data: bytes) -> list[str]:
 
 
 def _is_docx_meta_part(name: str) -> bool:
-    """Return True for DOCX/XLSX/PPTX parts that carry provenance, not visible content."""
-    return name.startswith(("docProps/", "customXml/"))
+    """Return True for OOXML parts that carry provenance or add-in state."""
+    low = name.lower()
+    return low.startswith(("docprops/", "customxml/")) or _is_ooxml_webextension_part(name)
+
+
+def _is_ooxml_webextension_part(name: str) -> bool:
+    """True for Office add-in metadata parts in Word, Excel, and PowerPoint."""
+    return bool(re.match(r"^(?:word|xl|ppt)/webextensions/", name, re.I))
+
+
+def office_owner_file(path: Path) -> Path | None:
+    """Return a sibling Office owner file that suggests the document is open."""
+    if not path.name:
+        return None
+    names = [f"~${path.name}"]
+    if len(path.name) > 2:
+        names.append(f"~${path.name[2:]}")
+    for name in dict.fromkeys(names):
+        candidate = path.with_name(name)
+        if candidate.exists():
+            return candidate
+    return None
+
+
+_WEBEXTENSION_MAX_FINDINGS = 30
+_WEBEXTENSION_AI_VENDOR_PREFIXES = (
+    "anthropic.",
+    "chatgpt.",
+    "claude.",
+    "copilot.",
+    "gemini.",
+    "openai.",
+    "synthid.",
+)
+
+
+class _WebExtensionFindingsLimitReached(Exception):
+    pass
+
+
+class _WebExtensionDoctypeRejected(Exception):
+    pass
+
+
+class _WebExtensionFindingsTarget:
+    """Stream XML start events without building a document tree."""
+
+    def __init__(self, on_start: Callable[[str, dict[str, str]], None]) -> None:
+        self._on_start = on_start
+
+    def start(self, tag: str, attributes: dict[str, str]) -> None:
+        self._on_start(tag, attributes)
+
+    def end(self, _tag: str) -> None:
+        pass
+
+    def data(self, _text: str) -> None:
+        pass
+
+    def doctype(self, *_args: object) -> None:
+        raise _WebExtensionDoctypeRejected
+
+    def close(self) -> None:
+        return None
+
+
+def _webextension_findings(name: str, raw: bytes) -> list[str]:
+    """Report Office add-in properties and references without scanning body text."""
+    findings: list[str] = []
+
+    def on_start(tag: str, attributes: dict[str, str]) -> None:
+        local_name = tag.rsplit("}", 1)[-1].casefold()
+        attributes_by_name = {
+            key.rsplit("}", 1)[-1].casefold(): value.strip() for key, value in attributes.items()
+        }
+        if local_name == "property":
+            property_name = attributes_by_name.get("name", "")
+            if property_name:
+                normalized = property_name.casefold()
+                vendor_property = any(
+                    normalized.startswith(prefix) or f".{prefix}" in normalized
+                    for prefix in _WEBEXTENSION_AI_VENDOR_PREFIXES
+                )
+                if vendor_property:
+                    findings.append(f"{name}: web-extension vendor property {property_name}")
+                else:
+                    findings.append(f"{name}: meta: web-extension property {property_name}")
+        elif local_name == "reference":
+            reference_id = attributes_by_name.get("id", "")
+            if reference_id:
+                findings.append(f"{name}: meta: web-extension reference id={reference_id}")
+        if len(findings) >= _WEBEXTENSION_MAX_FINDINGS:
+            raise _WebExtensionFindingsLimitReached
+
+    # The target rejects DOCTYPE declarations before entity declarations can be used.
+    parser = ET.XMLParser(target=_WebExtensionFindingsTarget(on_start))  # noqa: S314
+    with contextlib.suppress(
+        _WebExtensionFindingsLimitReached,
+        _WebExtensionDoctypeRejected,
+        ET.ParseError,
+    ):
+        parser.feed(raw)
+        parser.close()
+    return findings
 
 
 def _inspect_ooxml_zip(
@@ -2063,13 +2408,37 @@ def _inspect_ooxml_zip(
                 if not _is_docx_meta_part(name):
                     continue
                 raw = _read_zip_member(zf, info, budget)
+                webextension_part = _is_ooxml_webextension_part(name)
+                if webextension_part:
+                    webextension_hits = _webextension_findings(name, raw)
+                    if webextension_hits:
+                        if any(
+                            "web-extension vendor property " in hit for hit in webextension_hits
+                        ):
+                            has_ai = True
+                        findings.extend(webextension_hits)
                 c2, ai, hits = _blob_hits(raw)
+                if webextension_part and webextension_hits:
+                    # The structured finding already names a parsed vendor
+                    # property/reference. Avoid repeating the same vendor as
+                    # a weaker raw marker hit (e.g. "claude.fileId" plus
+                    # "ai:claude"). Keep unrelated markers and all C2PA hits.
+                    structured_text = " ".join(webextension_hits).casefold()
+                    hits = [
+                        hit
+                        for hit in hits
+                        if not (
+                            hit.lower().startswith("ai:")
+                            and hit.split(":", 1)[1].strip().casefold() in structured_text
+                        )
+                    ]
                 if c2 or ai:
                     if c2:
                         has_c2pa = True
                     if ai:
                         has_ai = True
-                    findings.append(f"{name}: {', '.join(hits[:6])}")
+                    if hits:
+                        findings.append(f"{name}: {', '.join(hits[:6])}")
             # always flag customXml presence lightly
             custom = [n for n in parts if n.startswith("customXml/")]
             if custom:
@@ -2121,10 +2490,15 @@ def _decode_xml_entities(s: str) -> str:
     """
 
     def _sub(m: re.Match[str]) -> str:
+        """Resolve one reference without passing unbounded digits to int()."""
         hex_digits, decimal, named = m.group(1), m.group(2), m.group(3)
         if named:
             return _XML_NAMED_ENTITIES[named]
-        codepoint = int(hex_digits, 16) if hex_digits else int(decimal)
+        digits = (hex_digits or decimal).lstrip("0") or "0"
+        # Unicode code points need at most six hex or seven decimal digits.
+        if len(digits) > (6 if hex_digits else 7):
+            return m.group(0)
+        codepoint = int(digits, 16 if hex_digits else 10)
         if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
             return m.group(0)  # not a character; leave for the real parser to reject
         try:
@@ -2396,10 +2770,11 @@ def _prune_dangling_relationships(
         return m.group(2) if m else ""
 
     def _drop(m: re.Match[str]) -> str:
+        """Use decoded targets for lookup while preserving each retained tag verbatim."""
         tag = m.group(0)
         if re.search(r"\bTargetMode\s*=", tag, re.I):
             return tag  # external (http / mailto / ...) — never pruned
-        target = _target_attr(tag)
+        target = _decode_xml_entities(_target_attr(tag))
         if target.startswith("/"):
             resolved = posixpath.normpath(target.lstrip("/"))
         else:
@@ -2556,6 +2931,13 @@ def _scrub_ooxml_zip(
                 actions.append(f"drop part {name}")
                 continue
 
+            # 2a. Office add-in state is stored outside the visible document
+            # body. Drop it from all supported OOXML packages; relationships
+            # to these parts are pruned after the archive is rewritten.
+            if _is_ooxml_webextension_part(name):
+                actions.append(f"drop Office web-extension part {name}")
+                continue
+
             # 3. docProps/ provenance
             if name in DOCX_META_PARTS or name.startswith("docProps/"):
                 if name.endswith("custom.xml"):
@@ -2605,6 +2987,15 @@ def _scrub_ooxml_zip(
                 )
                 if n:
                     actions.append(f"drop Content_Types custom.xml override x{n}")
+                    raw = new.encode("utf-8")
+                new, n = re.subn(
+                    r"""<Override\b(?=[^>]*\bPartName\s*=\s*["']/(?:word|xl|ppt)/webextensions/)[^>]*/>""",
+                    "",
+                    raw.decode("utf-8", errors="replace"),
+                    flags=re.I,
+                )
+                if n:
+                    actions.append(f"drop Content_Types web-extension overrides x{n}")
                     raw = new.encode("utf-8")
 
             # 5. Layer A text runs
@@ -4333,13 +4724,13 @@ def inspect_container(
     elif fmt == "html":
         # surrogateescape, not replace: clean_container() decodes the same way,
         # and U+FFFD substitutions would make the two disagree on the counts.
-        body = data.decode("utf-8", errors="surrogateescape")
+        body, _ = decode_utf8_bom(data)
         has_c2pa, has_ai, findings, details = inspect_html(body)
     elif fmt == "markdown":
-        body = data.decode("utf-8", errors="surrogateescape")
+        body, _ = decode_utf8_bom(data)
         has_c2pa, has_ai, findings, details = inspect_markdown(body)
     elif fmt == "latex":
-        body = data.decode("utf-8", errors="surrogateescape")
+        body, _ = decode_utf8_bom(data)
         has_c2pa, has_ai, findings, details = inspect_latex(body)
     else:
         has_c2pa, has_ai, findings = False, False, [f"unsupported container: {fmt}"]
@@ -4455,6 +4846,12 @@ def clean_container(
     data = path.read_bytes()
     fmt = fmt or detect_container_format(path, data)
     actions: list[str] = []
+    if fmt in {"docx", "xlsx", "pptx"}:
+        owner_file = office_owner_file(path)
+        if owner_file is not None:
+            raise ValueError(
+                f"refusing to clean an Office package while its owner file exists: {owner_file.name}"
+            )
     dest.parent.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {"format": fmt}
 
@@ -4496,7 +4893,7 @@ def clean_container(
         )
         safe_write_bytes(dest, cleaned)
     elif fmt == "html":
-        text = data.decode("utf-8", errors="surrogateescape")
+        text, has_bom = decode_utf8_bom(data)
         text, actions = clean_html(text)
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
@@ -4505,9 +4902,9 @@ def clean_container(
                     f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
                 )
                 text = text2
-        safe_write_text(dest, text)
+        safe_write_text(dest, text, bom=has_bom)
     elif fmt == "markdown":
-        text = data.decode("utf-8", errors="surrogateescape")
+        text, has_bom = decode_utf8_bom(data)
         text, actions = clean_markdown(text)
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
@@ -4516,9 +4913,9 @@ def clean_container(
                     f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
                 )
                 text = text2
-        safe_write_text(dest, text)
+        safe_write_text(dest, text, bom=has_bom)
     elif fmt == "latex":
-        text = data.decode("utf-8", errors="surrogateescape")
+        text, has_bom = decode_utf8_bom(data)
         text, actions = clean_latex(text)
         if also_layer_a_text:
             text2, stats = clean_text(text, normalize_spaces=normalize_spaces)
@@ -4527,7 +4924,7 @@ def clean_container(
                     f"layer A text: removed={stats['removed_count']} replaced={stats['replaced_count']}"
                 )
                 text = text2
-        safe_write_text(dest, text)
+        safe_write_text(dest, text, bom=has_bom)
     else:
         raise ValueError(f"unsupported container format: {fmt}")
 
