@@ -5,6 +5,8 @@ Targets:
 
   claude-code     ~/.claude/skills/<skill>            (personal, all projects)
   claude-project  <project>/.claude/skills/<skill>    (one repository)
+  codex           ~/.agents/skills/<skill>            (personal, all projects)
+  codex-project   <project>/.agents/skills/<skill>    (one repository)
   cowork          <skill>.zip to upload in Customize > Skills
   cursor          ~/.cursor/skills/<skill>            (default, historical)
 
@@ -16,11 +18,15 @@ target builds an upload bundle instead of writing to a directory.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
@@ -188,7 +194,7 @@ def skill_files(source: Path) -> list[Path]:
 
 
 # --------------------------------------------------------------------------
-# directory installs (Claude Code, Cursor)
+# directory installs (Claude Code, Codex, Cursor)
 # --------------------------------------------------------------------------
 
 
@@ -319,6 +325,11 @@ def destination_for(args: argparse.Namespace, skill: str) -> Path:
     if args.target == "claude-project":
         project = Path(args.project_dir or Path.cwd()).expanduser().resolve()
         return project / ".claude" / "skills" / skill
+    if args.target == "codex":
+        return home / ".agents" / "skills" / skill
+    if args.target == "codex-project":
+        project = Path(args.project_dir or Path.cwd()).expanduser().resolve()
+        return project / ".agents" / "skills" / skill
     raise SkillError(f"target {args.target} does not install into a directory")
 
 
@@ -330,6 +341,10 @@ HOST_HINTS = {
     "claude-project": (
         "Claude Code loads project skills from .claude/skills in the working directory "
         "and its parents. Commit the directory to share it (cloud sessions read it too)."
+    ),
+    "codex": "Select the skill in Codex; restart Codex if it does not appear.",
+    "codex-project": (
+        "Open the project in Codex and select the skill; restart Codex if it does not appear."
     ),
 }
 
@@ -347,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target",
         default=DEFAULT_TARGET,
-        choices=("cursor", "claude-code", "claude-project", "cowork"),
+        choices=("cursor", "claude-code", "claude-project", "codex", "codex-project", "cowork"),
         help=f"Where to install (default: {DEFAULT_TARGET})",
     )
     parser.add_argument("--list", action="store_true", help="List available skills and exit")
@@ -365,14 +380,86 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude-home", help="Override Claude Code home (default: ~/.claude)")
     parser.add_argument(
         "--project-dir",
-        help="Project root for --target claude-project (default: current directory)",
+        help="Project root for --target claude-project or codex-project (default: current directory)",
     )
     parser.add_argument(
         "-o",
         "--output",
         help="Bundle path for --target cowork (default: dist/<skill>.zip)",
     )
+    parser.add_argument(
+        "--check-service",
+        action="store_true",
+        default=True,
+        help="Probe service reachability at install time (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-check-service",
+        dest="check_service",
+        action="store_false",
+        help="Do not probe service reachability at install time",
+    )
     return parser
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header when following cross-origin redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(newurl)
+        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
+        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
+        orig_host = (orig.hostname or "").lower()
+        dest_host = (dest.hostname or "").lower()
+        if (orig.scheme.lower(), orig_host, orig_port) != (dest.scheme.lower(), dest_host, dest_port):
+            new_req.headers = {
+                k: v for k, v in new_req.headers.items() if k.lower() != "authorization"
+            }
+            new_req.unredirected_hdrs = {
+                k: v for k, v in new_req.unredirected_hdrs.items() if k.lower() != "authorization"
+            }
+        return new_req
+
+
+def check_service_reachability(url: str | None = None, timeout: float = 0.5) -> tuple[bool, str]:
+    """Check GET /health on WATERMARKS_SERVICE_URL (default http://127.0.0.1:8765)."""
+    endpoint = (url or os.environ.get("WATERMARKS_SERVICE_URL") or "http://127.0.0.1:8765").rstrip(
+        "/"
+    )
+    health_url = f"{endpoint}/health"
+    parsed = urllib.parse.urlsplit(health_url)
+    if parsed.scheme not in ("http", "https"):
+        return False, f"invalid service scheme: {parsed.scheme}"
+    is_local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    api_key = os.environ.get("WATERMARKS_SERVICE_API_KEY")
+    if api_key and parsed.scheme != "https" and not is_local:
+        return (
+            False,
+            f"insecure endpoint: refusing to send API key over plain remote HTTP ({endpoint})",
+        )
+    try:
+        req = urllib.request.Request(  # noqa: S310
+            health_url, headers={"User-Agent": "watermarks-remover-install"}
+        )
+        if api_key:
+            req.add_header("Authorization", f"Bearer {api_key}")
+        opener = urllib.request.build_opener(_SafeRedirectHandler)
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    version = data.get("version", "unknown")
+                    return True, f"service reachable at {endpoint} (v{version})"
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    return (
+        False,
+        f"service unreachable at {endpoint} (start with 'make serve' or 'docker compose up -d')",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -409,6 +496,10 @@ def main(argv: list[str] | None = None) -> int:
             "(or in the skills settings on claude.ai). Cowork, cloud and routine "
             "sessions load skills enabled for your account, not ~/.claude/skills."
         )
+        if args.check_service:
+            reachable, diag = check_service_reachability()
+            status_prefix = "Service:" if reachable else "Service notice:"
+            print(f"{status_prefix} {diag}")
         return 0
 
     try:
@@ -424,12 +515,18 @@ def main(argv: list[str] | None = None) -> int:
         "cursor": "Cursor",
         "claude-code": "Claude Code",
         "claude-project": "Claude Code (project)",
+        "codex": "Codex",
+        "codex-project": "Codex (project)",
     }[args.target]
     if backup is not None:
         print(f"{label}: backed up existing skill to {backup}")
     verb = "linked" if args.link else "installed"
     print(f"{label}: {verb} {destination}")
     print(HOST_HINTS[args.target])
+    if args.check_service:
+        reachable, diag = check_service_reachability()
+        status_prefix = "Service:" if reachable else "Service notice:"
+        print(f"{status_prefix} {diag}")
     return 0
 
 
